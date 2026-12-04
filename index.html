@@ -120,7 +120,6 @@ select:focus-visible,button:focus-visible,a:focus-visible,input:focus-visible{ou
       <button type="button" class="s-go" id="stopSearchGo">移動</button>
     </div>
     <div class="chiprow">
-      <button type="button" class="qbtn" id="qSakama">坂浜の4系統</button>
       <button type="button" class="qbtn on" id="qAll">全23系統</button>
       <button type="button" class="qbtn" id="qNone">すべて消す</button>
       <button type="button" class="qbtn" id="panelChip" aria-expanded="false" aria-controls="routePanel">系統一覧</button>
@@ -144,6 +143,9 @@ select:focus-visible,button:focus-visible,a:focus-visible,input:focus-visible{ou
   </div>
 
   <div id="mapBtns">
+    <button type="button" class="rbtn" id="btnLocate" aria-label="現在地を表示">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="3.2" fill="currentColor"/><circle cx="12" cy="12" r="7.5" stroke="currentColor" stroke-width="2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    </button>
     <div class="zoomgrp">
       <button type="button" class="rbtn" id="btnZoomIn" aria-label="拡大">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>
@@ -490,11 +492,6 @@ function setQuick(id){
   document.querySelectorAll(".qbtn").forEach(function(b){b.classList.remove("on");});
   if(id)document.getElementById(id).classList.add("on");
 }
-function fitSakama(){
-  var bounds=L.latLngBounds([]);
-  SAKAMA_ROUTES.forEach(function(id){routeById(id).stops.forEach(function(s){if(COORDS[s])bounds.extend(COORDS[s]);});});
-  map.fitBounds(bounds.pad(0.12));
-}
 document.addEventListener("DOMContentLoaded",function(){
   document.getElementById("fbReload").addEventListener("click",function(){location.reload();});
   document.getElementById("panelToggle").addEventListener("click",function(){closePanel();});
@@ -535,11 +532,7 @@ document.addEventListener("DOMContentLoaded",function(){
   setTimeout(function(){if(map){map.invalidateSize();render();}},2000);
   document.getElementById("btnZoomIn").addEventListener("click",function(){map.zoomIn();});
   document.getElementById("btnZoomOut").addEventListener("click",function(){map.zoomOut();});
-  document.getElementById("qSakama").addEventListener("click",function(){
-    clearHighlight();Object.keys(visible).forEach(function(k){delete visible[k];});
-    SAKAMA_ROUTES.forEach(function(id){visible[id]=true;});render();
-    setQuick("qSakama");fitSakama();
-  });
+  document.getElementById("btnLocate").addEventListener("click",function(){map.locate({setView:true,maxZoom:16});});
   document.getElementById("qAll").addEventListener("click",function(){
     clearHighlight();ROUTES.forEach(function(r){visible[r.id]=true;});render();
     setQuick("qAll");
@@ -559,9 +552,10 @@ document.addEventListener("DOMContentLoaded",function(){
   });
   document.getElementById("tripClear").addEventListener("click",function(){
     closeSheet();
-    clearHighlight();Object.keys(visible).forEach(function(k){delete visible[k];});
-    SAKAMA_ROUTES.forEach(function(id){visible[id]=true;});render();
-    setQuick("qSakama");fitSakama();
+    clearHighlight();ROUTES.forEach(function(r){visible[r.id]=true;});render();
+    setQuick("qAll");
+    var bounds=L.latLngBounds([]);Object.keys(COORDS).forEach(function(s){if(s!=="羽田空港")bounds.extend(COORDS[s]);});
+    map.fitBounds(bounds.pad(0.08));
   });
 });
 </script>
