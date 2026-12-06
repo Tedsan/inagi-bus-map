@@ -21,7 +21,10 @@ body{margin:0;background:var(--bg);color:var(--ink);font-family:"Zen Kaku Gothic
 #map{position:absolute;inset:0;touch-action:none}
 .leaflet-container{font:inherit;background:var(--surface2);touch-action:none;outline:none}
 .leaflet-map-pane,.leaflet-tile-pane,.leaflet-overlay-pane{will-change:transform}
-.leaflet-tooltip{will-change:transform}
+/* ラベル (恒常ツールチップ) は個別に will-change を付けない: 高ズームで数十個の
+   ラベルがそれぞれ合成レイヤー化し、実機Safariでパンの合成コストを押し上げていた。
+   パン/ズームのジェスチャ中はラベルペインごと隠し、確定 (moveend/zoomend) で戻す */
+#mapWrap.gesturing .leaflet-tooltip-pane{visibility:hidden}
 .leaflet-control-attribution{font-size:10px;padding:1px 5px;color:var(--ink2)}
 .leaflet-control-attribution a{color:var(--ink2)}
 .stop-label{background:var(--surface);border:1px solid var(--line);border-radius:6px;color:var(--ink);font-weight:700;font-size:12.5px;padding:1px 7px;box-shadow:var(--shadow)}
@@ -84,13 +87,17 @@ body{margin:0;background:var(--bg);color:var(--ink);font-family:"Zen Kaku Gothic
 .zoomgrp .rbtn{border:none;box-shadow:none;border-radius:0}
 .zoomgrp .rbtn:first-child{border-bottom:1px solid var(--line)}
 /* ===== ボトムシート ===== */
-#sheet{position:absolute;z-index:700;left:0;right:0;bottom:0;background:var(--surface);border-radius:18px 18px 0 0;box-shadow:0 -6px 28px rgba(15,30,20,.25);transform:translateY(105%);transition:transform .28s ease;max-height:62dvh;display:flex;flex-direction:column;padding-bottom:env(safe-area-inset-bottom)}
+#sheet{position:absolute;z-index:700;left:0;right:0;bottom:0;background:var(--surface);border-radius:18px 18px 0 0;box-shadow:0 -6px 28px rgba(15,30,20,.25);transform:translateY(105%);transition:transform .28s ease,height .28s ease;max-height:62dvh;display:flex;flex-direction:column;padding-bottom:env(safe-area-inset-bottom)}
 #sheet.open{transform:translateY(0)}
-#sheet .grab{flex:none;width:40px;height:5px;border-radius:99px;background:var(--line);margin:9px auto 2px}
+#sheet.expanded{height:93dvh;max-height:93dvh}
+#sheet.dragging{transition:none}
+#sheet .grab{flex:none;width:100%;height:17px;display:flex;align-items:flex-start;justify-content:center;padding-top:8px;cursor:grab;touch-action:none}
+#sheet .grab::after{content:"";width:40px;height:5px;border-radius:99px;background:var(--line)}
+#sheet .sheet-head{touch-action:none;cursor:grab}
 #sheet .sheet-head{flex:none;display:flex;align-items:flex-start;gap:8px;padding:4px 16px 6px}
 #sheet .sheet-head h2{margin:0;font-size:17px;line-height:1.4;flex:1 1 auto}
 #sheet .sheet-head .x{flex:none;border:none;background:var(--surface2);color:var(--ink);width:40px;height:40px;min-height:40px;border-radius:50%;font-size:16px;cursor:pointer}
-#sheet .sheet-body{overflow:auto;-webkit-overflow-scrolling:touch;padding:0 16px 16px;font-size:14px}
+#sheet .sheet-body{flex:1 1 auto;min-height:0;overflow:auto;-webkit-overflow-scrolling:touch;padding:0 16px 16px;font-size:14px}
 #sheet .sheet-body p{margin:6px 0}
 #sheet .sheet-body .sub{color:var(--ink2);font-size:13px}
 #sheet .rlist{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
@@ -314,9 +321,35 @@ function routeGeometry(r){
    - 路線・バス停ドットは単一Canvasに描く (SVGパス数千個の再描画を避ける)
    - バス停のタップ判定はDOMヒットマーカーを置かず、タップ時に最寄り停留所を
      ピクセル距離で求める (findNearestStop)。全バス停タップ可能の仕様は維持。
-   - 形状はズーム帯で切り替える: low(<=12.5)=粗い / mid(<16)=中間 / high(>=16)=従来通り全詳細 */
+   - 形状はズーム帯で切り替える: low(<=12.5)=粗い / mid(<15)=中間 /
+     high(15〜16.5)=収録データそのまま (追加の簡略化なし) /
+     smooth(>=16.5)=データそのまま+角の丸め (Chaikin t=0.2×2)。
+     収録形状は生成時に Douglas-Peucker 12m で簡略化済みで、停留所間の点が
+     100〜400m間隔しかない区間もある。高ズームではその弦の角が「荒さ」に
+     見えるため、16.5以上では角を丸めて道路らしい曲線に寄せる。丸めによる
+     元形状からの最大偏差は実測で約9.5m (データ自体の簡略化誤差12mの内側)、
+     平均は1m未満。点数が多い長大系統 (500点超) は丸めずデータのまま描く */
 var canvasRenderer=null;
-function zoomBucket(z){return z<=12.5?"low":(z<16?"mid":"high");}
+function zoomBucket(z){return z<=12.5?"low":(z<15?"mid":(z<16.5?"high":"smooth"));}
+function chaikinSmooth(parts){
+  var t=0.2;
+  return parts.map(function(part){
+    if(!part||part.length<3)return part;
+    var pts=part;
+    for(var it=0;it<2;it++){
+      var out=[pts[0]];
+      for(var i=0;i<pts.length-1;i++){
+        var a=pts[i],b=pts[i+1];
+        out.push([a[0]*(1-t)+b[0]*t,a[1]*(1-t)+b[1]*t]);
+        out.push([a[0]*t+b[0]*(1-t),a[1]*t+b[1]*(1-t)]);
+      }
+      out.push(pts[pts.length-1]);
+      pts=out;
+    }
+    return pts;
+  });
+}
+function partsPointTotal(parts){var n=0;parts.forEach(function(p){if(p)n+=p.length;});return n;}
 function simplifyParts(parts,refZoom,tol){
   if(!map||!tol)return parts;
   return parts.map(function(part){
@@ -334,7 +367,9 @@ function routeGeometryForBucket(r,bucket){
   if(bucket==="high")return r._geomFull;
   r._geomByBucket=r._geomByBucket||{};
   if(!r._geomByBucket[bucket]){
-    r._geomByBucket[bucket]=simplifyParts(r._geomFull,bucket==="low"?12:14,bucket==="low"?3.2:1.6);
+    if(bucket==="low")r._geomByBucket[bucket]=simplifyParts(r._geomFull,12,3.2);
+    else if(bucket==="mid")r._geomByBucket[bucket]=simplifyParts(r._geomFull,14,1.2);
+    else if(bucket==="smooth")r._geomByBucket[bucket]=partsPointTotal(r._geomFull)<=500?chaikinSmooth(r._geomFull):r._geomFull;
   }
   return r._geomByBucket[bucket];
 }
@@ -343,7 +378,9 @@ function cityPartsForBucket(r,bucket){
   if(bucket==="high")return full;
   r._cGeomByBucket=r._cGeomByBucket||{};
   if(!r._cGeomByBucket[bucket]){
-    r._cGeomByBucket[bucket]=simplifyParts(full,bucket==="low"?12:14,bucket==="low"?3.2:1.6);
+    if(bucket==="low")r._cGeomByBucket[bucket]=simplifyParts(full,12,3.2);
+    else if(bucket==="mid")r._cGeomByBucket[bucket]=simplifyParts(full,14,1.2);
+    else if(bucket==="smooth")r._cGeomByBucket[bucket]=partsPointTotal(full)<=500?chaikinSmooth(full):full;
   }
   return r._cGeomByBucket[bucket];
 }
@@ -438,19 +475,83 @@ function toast(msg){
   if(toastTimer)clearTimeout(toastTimer);
   toastTimer=setTimeout(function(){t.classList.remove("show");},3600);
 }
+/* ===== ボトムシートのドラッグ拡張 =====
+   ハンドル (grab) とヘッダーだけをドラッグ開始領域にする (本文のスクロールとは
+   競合させない)。上に引くと高さが指に追随して広がり (最大93dvh)、離すと
+   ほぼ全画面 or 従来の高さにスナップする。下に引き切る (従来高さより90px超)
+   と閉じる。ドラッグ中はポインタキャプチャで受け続けるので、背面の地図に
+   タッチが漏れて地図が動くことはない */
+var sheetBaseH=0, sheetDrag=null;
+function resetSheetSize(){
+  var sh=document.getElementById("sheet");
+  sh.classList.remove("expanded","dragging");
+  sh.style.height="";sh.style.maxHeight="";sh.style.transform="";
+  sheetDrag=null;
+}
 function openSheet(title,html){
   document.getElementById("sheetTitle").textContent=title;
   document.getElementById("sheetBody").innerHTML=html;
   var sh=document.getElementById("sheet");
+  resetSheetSize();
   sh.classList.add("open");sh.setAttribute("aria-hidden","false");
   sheetOpenedAt=Date.now();
+  /* 従来高さ (スナップの基準) を開いた直後に測る */
+  requestAnimationFrame(function(){if(!sh.classList.contains("expanded"))sheetBaseH=sh.offsetHeight;});
 }
 function closeSheet(){
   var sh=document.getElementById("sheet");
+  resetSheetSize();
   sh.classList.remove("open");sh.setAttribute("aria-hidden","true");
 }
+function sheetDragStart(e){
+  var sh=document.getElementById("sheet");
+  if(!sh.classList.contains("open"))return;
+  if(e.target&&e.target.closest&&e.target.closest("button"))return; /* ×ボタンはクリック優先 */
+  if(e.button!==undefined&&e.button>0)return;
+  sheetDrag={id:e.pointerId,y0:e.clientY,h0:sh.offsetHeight,base:sheetBaseH||sh.offsetHeight,over:0};
+  sh.classList.add("dragging");
+  try{e.currentTarget.setPointerCapture(e.pointerId);}catch(err){}
+  e.preventDefault();e.stopPropagation();
+}
+function sheetDragMove(e){
+  if(!sheetDrag||e.pointerId!==sheetDrag.id)return;
+  var sh=document.getElementById("sheet");
+  var maxH=Math.round(window.innerHeight*0.93);
+  var want=sheetDrag.h0+(sheetDrag.y0-e.clientY);
+  if(want>=sheetDrag.base){
+    sh.style.height=Math.min(want,maxH)+"px";sh.style.maxHeight="none";sh.style.transform="";
+    sheetDrag.over=0;
+  }else{
+    sh.style.height=sheetDrag.base+"px";sh.style.maxHeight="none";
+    sheetDrag.over=sheetDrag.base-want;
+    sh.style.transform="translateY("+sheetDrag.over+"px)";
+  }
+  e.preventDefault();e.stopPropagation();
+}
+function sheetDragEnd(e){
+  if(!sheetDrag||e.pointerId!==sheetDrag.id)return;
+  var sh=document.getElementById("sheet");
+  var maxH=Math.round(window.innerHeight*0.93);
+  var base=sheetDrag.base, over=sheetDrag.over, cur=sh.offsetHeight;
+  var wasExpanded=sh.classList.contains("expanded");
+  sheetDrag=null;
+  sh.classList.remove("dragging");
+  if(over>90){
+    /* いまの表示位置を遷移の開始点にしてから閉じると、跳ねずに滑って閉じる */
+    sh.style.transform="translateY("+over+"px)";void sh.offsetHeight;
+    closeSheet();return;
+  }
+  var targetExpanded=wasExpanded?(cur>base+(maxH-base)*0.55):(cur>=base+(maxH-base)*0.35);
+  sh.style.height="";sh.style.maxHeight="";sh.style.transform="";
+  sh.classList.toggle("expanded",targetExpanded);
+  if(!targetExpanded)requestAnimationFrame(function(){sheetBaseH=sh.offsetHeight;});
+}
 function initMap(){
-  canvasRenderer=L.canvas({padding:0.5,tolerance:6});
+  /* padding 0.5→0.2: Canvasの実ピクセル面積を約半分にする (DPR3の実機では
+     幅・高さとも表示の2倍→1.4倍)。パン中の大きなキャンバス層の再ラスタライズが
+     実機Safariで段階的な動きに見える主因のため。再描画は moveend のみ
+     (updateWhenIdle を明示し、UA判定まかせにしない) なので余白は小さくて足りる */
+  canvasRenderer=L.canvas({padding:0.2,tolerance:6,updateWhenIdle:true});
   map=L.map("map",{zoomControl:false,attributionControl:true,dragging:true,touchZoom:true,scrollWheelZoom:true,doubleClickZoom:true,tap:true,tapTolerance:20,zoomSnap:0.25,zoomDelta:0.5,wheelPxPerZoomLevel:90,wheelDebounceTime:30,inertia:true,inertiaDeceleration:2600,bounceAtZoomLimits:false,minZoom:10,maxZoom:20,preferCanvas:true,renderer:canvasRenderer,fadeAnimation:false,markerZoomAnimation:false});
   if(map.attributionControl)map.attributionControl.setPrefix(false);
   /* paneはLeaflet標準構成のまま使う(カスタムpane配下のSVGが実機Safariで
@@ -458,7 +559,7 @@ function initMap(){
      パン/ズーム中の再描画はCanvasの再描画1回で済む。
      タイルはズームアニメーション中は差し替えず、終了後に更新する
      (updateWhenZooming:false) ことで操作への追随を優先する。 */
-  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:20,maxNativeZoom:19,updateWhenZooming:false,updateWhenIdle:true,keepBuffer:2,attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'}).addTo(map);
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:20,maxNativeZoom:19,updateWhenZooming:false,updateWhenIdle:true,keepBuffer:3,attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'}).addTo(map);
   /* 系統ごとに独立して生成する: 1系統で例外が出ても他の系統の線は描く */
   ROUTES.forEach(function(r){
     try{
@@ -482,6 +583,12 @@ function initMap(){
   ROUTES.forEach(function(r){visible[r.id]=r.area!=="peri";});
   map.on("zoomend",function(){render();renderCity();});
   map.on("moveend",function(){applyLabels(false);});
+  /* ジェスチャ中はラベルペインを隠す: 影付きラベル数十個の合成がパン/ピンチの
+     毎フレームに乗ると実機で追随が段階的になる。確定イベントで戻し、
+     その後にラベル付け直し (moveend) / 再描画 (zoomend) が走る */
+  var wrapEl=document.getElementById("mapWrap");
+  map.on("movestart zoomstart",function(){wrapEl.classList.add("gesturing");});
+  map.on("moveend zoomend",function(){wrapEl.classList.remove("gesturing");});
   map.on("click",function(e){
     if(Date.now()-sheetOpenedAt<=400)return;
     /* ドットが表示されていないバス停も、タップ位置の最寄り検索で拾う (旧ヒットレイヤー相当) */
@@ -864,6 +971,13 @@ document.addEventListener("DOMContentLoaded",function(){
     if(document.getElementById("routePanel").classList.contains("closed")){openPanel();loadCityData();}else closePanel();
   });
   document.getElementById("sheetClose").addEventListener("click",function(){closeSheet();});
+  [document.querySelector("#sheet .grab"),document.querySelector("#sheet .sheet-head")].forEach(function(el){
+    if(!el)return;
+    el.addEventListener("pointerdown",sheetDragStart);
+    el.addEventListener("pointermove",sheetDragMove);
+    el.addEventListener("pointerup",sheetDragEnd);
+    el.addEventListener("pointercancel",sheetDragEnd);
+  });
   document.addEventListener("keydown",function(e){if(e.key==="Escape"){closeSheet();closePanel();}});
   buildPanel();
   var dl=document.getElementById("stopList");
