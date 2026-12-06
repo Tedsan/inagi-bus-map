@@ -20,10 +20,13 @@ body{margin:0;background:var(--bg);color:var(--ink);font-family:"Zen Kaku Gothic
 #mapWrap{position:fixed;inset:0;overflow:hidden;background:var(--surface2)}
 #map{position:absolute;inset:0;touch-action:none}
 .leaflet-container{font:inherit;background:var(--surface2);touch-action:none;outline:none}
-.leaflet-map-pane,.leaflet-tile-pane,.leaflet-overlay-pane{will-change:transform}
-/* ラベル (恒常ツールチップ) は個別に will-change を付けない: 高ズームで数十個の
+.leaflet-map-pane,.leaflet-tile-pane{will-change:transform}
+/* overlay-pane には will-change を付けない: 実機Safari/WebViewで合成レイヤー化した
+   オーバーレイが描画ごと落ちる回帰があったため標準の合成に戻した。
+   ラベル (恒常ツールチップ) は個別に will-change を付けない: 高ズームで数十個の
    ラベルがそれぞれ合成レイヤー化し、実機Safariでパンの合成コストを押し上げていた。
-   パン/ズームのジェスチャ中はラベルペインごと隠し、確定 (moveend/zoomend) で戻す */
+   パン/ズームのジェスチャ中はラベルペインごと隠し、確定 (moveend/zoomend) で戻す。
+   戻し忘れ防止に dragend/pointerup/ウォッチドッグでも必ず解除する (initMap参照) */
 #mapWrap.gesturing .leaflet-tooltip-pane{visibility:hidden}
 .leaflet-control-attribution{font-size:10px;padding:1px 5px;color:var(--ink2)}
 .leaflet-control-attribution a{color:var(--ink2)}
@@ -318,7 +321,10 @@ function routeGeometry(r){
   return parts;
 }
 /* ===== 描画軽量化 (操作感対策) =====
-   - 路線・バス停ドットは単一Canvasに描く (SVGパス数千個の再描画を避ける)
+   - 路線・バス停ドットは単一SVGに描く。Canvas描画は実機iOS WebViewで
+     高ズーム時に線・ドットが丸ごと描画されない回帰 (2026-12-06実機報告) が
+     あったため、同実機で描画実績のあるSVGに戻した。軽量化はCanvas化ではなく
+     「形状のズーム帯別簡略化・画面内だけのラベル・DOMヒットマーカー廃止」で担う
    - バス停のタップ判定はDOMヒットマーカーを置かず、タップ時に最寄り停留所を
      ピクセル距離で求める (findNearestStop)。全バス停タップ可能の仕様は維持。
    - 形状はズーム帯で切り替える: low(<=12.5)=粗い / mid(<15)=中間 /
@@ -329,7 +335,7 @@ function routeGeometry(r){
      見えるため、16.5以上では角を丸めて道路らしい曲線に寄せる。丸めによる
      元形状からの最大偏差は実測で約9.5m (データ自体の簡略化誤差12mの内側)、
      平均は1m未満。点数が多い長大系統 (500点超) は丸めずデータのまま描く */
-var canvasRenderer=null;
+var routeRenderer=null;
 function zoomBucket(z){return z<=12.5?"low":(z<15?"mid":(z<16.5?"high":"smooth"));}
 function chaikinSmooth(parts){
   var t=0.2;
@@ -547,23 +553,22 @@ function sheetDragEnd(e){
   if(!targetExpanded)requestAnimationFrame(function(){sheetBaseH=sh.offsetHeight;});
 }
 function initMap(){
-  /* padding 0.5→0.2: Canvasの実ピクセル面積を約半分にする (DPR3の実機では
-     幅・高さとも表示の2倍→1.4倍)。パン中の大きなキャンバス層の再ラスタライズが
-     実機Safariで段階的な動きに見える主因のため。再描画は moveend のみ
-     (updateWhenIdle を明示し、UA判定まかせにしない) なので余白は小さくて足りる */
-  canvasRenderer=L.canvas({padding:0.2,tolerance:6,updateWhenIdle:true});
-  map=L.map("map",{zoomControl:false,attributionControl:true,dragging:true,touchZoom:true,scrollWheelZoom:true,doubleClickZoom:true,tap:true,tapTolerance:20,zoomSnap:0.25,zoomDelta:0.5,wheelPxPerZoomLevel:90,wheelDebounceTime:30,inertia:true,inertiaDeceleration:2600,bounceAtZoomLimits:false,minZoom:10,maxZoom:20,preferCanvas:true,renderer:canvasRenderer,fadeAnimation:false,markerZoomAnimation:false});
+  /* レンダラはSVGを使う: Canvas (padding削減+updateWhenIdle) は実機iOS WebViewで
+     高ズーム表示時に路線・バス停が一切描画されない回帰があった (2026-12-06)。
+     SVGは同実機で従来から描画できている方式。padding 0.5 はパン時に画面端の
+     線が欠けないための余白 (SVGレンダラは移動のたびに再描画するので小さくしない) */
+  routeRenderer=L.svg({padding:0.5});
+  map=L.map("map",{zoomControl:false,attributionControl:true,dragging:true,touchZoom:true,scrollWheelZoom:true,doubleClickZoom:true,tap:true,tapTolerance:20,zoomSnap:0.25,zoomDelta:0.5,wheelPxPerZoomLevel:90,wheelDebounceTime:30,inertia:true,inertiaDeceleration:2600,bounceAtZoomLimits:false,minZoom:10,maxZoom:20,fadeAnimation:false,markerZoomAnimation:false});
   if(map.attributionControl)map.attributionControl.setPrefix(false);
   /* paneはLeaflet標準構成のまま使う(カスタムpane配下のSVGが実機Safariで
-     描画されなかった回帰の回避)。路線・ドットは全て単一Canvasに描くため、
-     パン/ズーム中の再描画はCanvasの再描画1回で済む。
+     描画されなかった回帰の回避)。
      タイルはズームアニメーション中は差し替えず、終了後に更新する
      (updateWhenZooming:false) ことで操作への追随を優先する。 */
   L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:20,maxNativeZoom:19,updateWhenZooming:false,updateWhenIdle:true,keepBuffer:3,attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'}).addTo(map);
   /* 系統ごとに独立して生成する: 1系統で例外が出ても他の系統の線は描く */
   ROUTES.forEach(function(r){
     try{
-      var pl=L.polyline(routeGeometry(r),{renderer:canvasRenderer,color:routeColor(r),weight:3,opacity:0.75,bubblingMouseEvents:false}).bindTooltip(r.code+" "+r.name,{sticky:true});
+      var pl=L.polyline(routeGeometry(r),{renderer:routeRenderer,color:routeColor(r),weight:3,opacity:0.75,bubblingMouseEvents:false}).bindTooltip(r.code+" "+r.name,{sticky:true});
       pl._bucket="high";
       pl.on("click",function(){showRouteInfo(r);});
       polylines[r.id]=pl;
@@ -573,7 +578,7 @@ function initMap(){
   Object.keys(COORDS).forEach(function(name){
     try{
       var st=!!STATION_STOPS[name];
-      var m=L.circleMarker(COORDS[name],{renderer:canvasRenderer,radius:st?6:3.5,color:"#1f2937",weight:st?2.5:1.5,fillColor:"#ffffff",fillOpacity:1,bubblingMouseEvents:false});
+      var m=L.circleMarker(COORDS[name],{renderer:routeRenderer,radius:st?6:3.5,color:"#1f2937",weight:st?2.5:1.5,fillColor:"#ffffff",fillOpacity:1,bubblingMouseEvents:false});
       m.on("click",function(){selectStop(name);});
       if(KEY_LABELS[name])m.bindTooltip(name,{permanent:true,direction:"right",offset:[10,0],className:"stop-label"});
       else m.bindTooltip(name);
@@ -584,11 +589,24 @@ function initMap(){
   map.on("zoomend",function(){render();renderCity();});
   map.on("moveend",function(){applyLabels(false);});
   /* ジェスチャ中はラベルペインを隠す: 影付きラベル数十個の合成がパン/ピンチの
-     毎フレームに乗ると実機で追随が段階的になる。確定イベントで戻し、
-     その後にラベル付け直し (moveend) / 再描画 (zoomend) が走る */
+     毎フレームに乗ると実機で追随が段階的になる。確定イベントで戻すが、
+     WebViewでは moveend/zoomend が取りこぼされる場合に備え、dragend・
+     コンテナの pointerup・1.2秒ウォッチドッグでも必ず解除し、通常状態で
+     ラベルが隠れたままになる経路を残さない */
   var wrapEl=document.getElementById("mapWrap");
-  map.on("movestart zoomstart",function(){wrapEl.classList.add("gesturing");});
-  map.on("moveend zoomend",function(){wrapEl.classList.remove("gesturing");});
+  var gestureWatchdog=null;
+  function clearGesturing(){
+    wrapEl.classList.remove("gesturing");
+    if(gestureWatchdog){clearTimeout(gestureWatchdog);gestureWatchdog=null;}
+  }
+  map.on("movestart zoomstart",function(){
+    wrapEl.classList.add("gesturing");
+    if(gestureWatchdog)clearTimeout(gestureWatchdog);
+    gestureWatchdog=setTimeout(clearGesturing,1200);
+  });
+  map.on("moveend zoomend dragend",clearGesturing);
+  document.getElementById("map").addEventListener("pointerup",clearGesturing);
+  document.getElementById("map").addEventListener("pointercancel",clearGesturing);
   map.on("click",function(e){
     if(Date.now()-sheetOpenedAt<=400)return;
     /* ドットが表示されていないバス停も、タップ位置の最寄り検索で拾う (旧ヒットレイヤー相当) */
@@ -600,7 +618,7 @@ function initMap(){
   });
   map.on("locationfound",function(e){
     if(meMarker)map.removeLayer(meMarker);
-    meMarker=L.circleMarker(e.latlng,{renderer:canvasRenderer,radius:8,color:"#ffffff",weight:3,fillColor:"#1a73e8",fillOpacity:1}).addTo(map);
+    meMarker=L.circleMarker(e.latlng,{renderer:routeRenderer,radius:8,color:"#ffffff",weight:3,fillColor:"#1a73e8",fillOpacity:1}).addTo(map);
     toast("現在地を表示しました");
   });
   map.on("locationerror",function(){toast("現在地を取得できませんでした");});
@@ -618,7 +636,7 @@ function initMap(){
     var onM=0,onP=0;
     Object.keys(markers).forEach(function(k){if(map.hasLayer(markers[k]))onM++;});
     Object.keys(polylines).forEach(function(k){if(map.hasLayer(polylines[k]))onP++;});
-    return {renderer:"canvas",domNodesInMap:document.querySelectorAll("#map *").length,svgInMap:document.querySelectorAll("#map svg").length,canvasInMap:document.querySelectorAll("#map canvas").length,hitDomMarkers:Object.keys(hitMarkers).length,permanentLabels:document.querySelectorAll("#map .leaflet-tooltip").length,markersOnMap:onM,polylinesOnMap:onP,zoom:map.getZoom(),bucket:zoomBucket(map.getZoom())};
+    return {renderer:"svg",domNodesInMap:document.querySelectorAll("#map *").length,svgInMap:document.querySelectorAll("#map svg").length,canvasInMap:document.querySelectorAll("#map canvas").length,hitDomMarkers:Object.keys(hitMarkers).length,permanentLabels:document.querySelectorAll("#map .leaflet-tooltip").length,markersOnMap:onM,polylinesOnMap:onP,zoom:map.getZoom(),bucket:zoomBucket(map.getZoom())};
   };
 }
 function render(){
@@ -731,7 +749,7 @@ function renderCity(){
       var pl=cityPolylines[r.id];
       if(cityVisible[r.id]){
         if(!pl){
-          pl=L.polyline(cityPartsForBucket(r,bucket),{renderer:canvasRenderer,color:r.color,weight:3,opacity:0.75,bubblingMouseEvents:false}).bindTooltip((r.code?r.code+" ":"")+r.name,{sticky:true});
+          pl=L.polyline(cityPartsForBucket(r,bucket),{renderer:routeRenderer,color:r.color,weight:3,opacity:0.75,bubblingMouseEvents:false}).bindTooltip((r.code?r.code+" ":"")+r.name,{sticky:true});
           pl.on("click",function(){showCityRouteInfo(r);});
           pl._bucket=bucket;
           cityPolylines[r.id]=pl;
@@ -750,7 +768,7 @@ function renderCity(){
       var m=cityMarkers[si];
       if(zoom>=13||isSt){
         if(!m){
-          m=L.circleMarker([s[1],s[2]],{renderer:canvasRenderer,radius:isSt?6:3.5,color:"#1f2937",weight:isSt?2.5:1.5,fillColor:"#ffffff",fillOpacity:1,bubblingMouseEvents:false});
+          m=L.circleMarker([s[1],s[2]],{renderer:routeRenderer,radius:isSt?6:3.5,color:"#1f2937",weight:isSt?2.5:1.5,fillColor:"#ffffff",fillOpacity:1,bubblingMouseEvents:false});
           m.on("click",function(){selectCityStop(si);});
           m.bindTooltip(s[0]);
           cityMarkers[si]=m;
